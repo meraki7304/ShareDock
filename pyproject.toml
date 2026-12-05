@@ -1,0 +1,18 @@
+[project]
+name = "sharedock"
+version = "0.1.0"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.141.1",
+    "pillow>=13.0.0",
+    "pystray>=0.19.5",
+    "python-multipart>=0.0.32",
+    "uvicorn[standard]>=0.52.4",
+    "zipstream-ng>=1.9.3",
+]
+
+[dependency-groups]
+dev = [
+    "playwright>=1.62.0",
+    "pyinstaller>=6.22.2",
+]
