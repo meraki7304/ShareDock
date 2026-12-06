@@ -16,3 +16,9 @@
 ## 回归测试
 
 安装项目依赖和 `httpx` 后，运行 `python -m unittest discover -s tests -v`。测试只使用临时目录和进程内 HTTP 客户端。
+
+## 云端打包和正式发布
+
+- 推送普通分支只运行 Windows x64 回归测试，不打包、不发版。
+- 如需试包，工作流进入默认分支后，在 Actions → ShareDock CI 中手动运行。成功后下载 `sharedock-windows-x64` 产物，内含 `ShareDock.exe` 和 SHA-256 校验文件；试包不会发布 Release。
+- 正式发布时，先合入 `main`，再为 `main` 上的提交推送新的稳定标签（例如 `v1.2.3`）。工作流通过测试、打包、EXE 启动检查和校验和复核后，才自动发布同名 Release。预发布标签不会发布，已有 Release（含草稿）不会被覆盖。
