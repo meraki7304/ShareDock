@@ -48,12 +48,14 @@ SHARES_KEY = "shares"  # 共享文件夹/文件的虚拟路径前缀（零拷贝
 MOUNTS_PATH = DATA_DIR / "mounts.json"  # 共享名 → 本机绝对路径
 CONFIG_PATH = DATA_DIR / "config.json"  # 主机配置
 NOTES_PATH = DATA_DIR / "notes.json"  # 局域网文字便签
-TRASH_DIR = DATA_DIR / ".trash"  # 回收站（24 小时自动清理）
+TRASH_DIR = DATA_DIR / ".trash"  # 兼容旧回收站
+TRASH_ROOTS_PATH = DATA_DIR / "trash-roots.json"
 THUMBS_DIR = DATA_DIR / ".thumbs"  # 图片缩略图缓存
 
 _mounts_lock = threading.Lock()
 _config_lock = threading.Lock()
 _notes_lock = threading.Lock()
+_trash_lock = threading.RLock()
 _upload_move_lock = threading.Lock()
 _share_links_lock = threading.Lock()
 _zip_tickets_lock = threading.Lock()
@@ -401,47 +403,79 @@ def _close_all_sse():
 
 # ---------- 回收站清理、残留临时文件清理与目录文件监听 ----------
 
-def _cleanup_single_trash_dir(tdir: Path, now: float, max_age_sec: int):
-    if not tdir.exists():
-        return
+def _read_trash_roots() -> list[Path]:
     try:
-        with os.scandir(tdir) as it:
-            entries = list(it)
-    except OSError:
-        return
-    for e in entries:
-        if not e.is_dir(follow_symlinks=False):
-            continue
-        deleted_at = None
-        meta_path = Path(e.path) / "meta.json"
+        values = json.loads(TRASH_ROOTS_PATH.read_text("utf-8"))
+    except FileNotFoundError:
+        return []
+    if not isinstance(values, list):
+        raise ValueError("回收站目录索引损坏")
+    return [Path(value) for value in values if isinstance(value, str) and Path(value).is_absolute()]
+
+
+def _remember_trash_root(root: Path):
+    with _trash_lock:
+        roots = _read_trash_roots()
+        if root not in roots:
+            _atomic_write_json(TRASH_ROOTS_PATH, [str(path) for path in [*roots, root]])
+
+
+def _trash_locations() -> list[tuple[Path, Path | None]]:
+    active = get_share_dir()
+    try:
+        roots = _read_trash_roots()
+    except (OSError, ValueError):
+        # Current and legacy trash still remain accessible when the index is unreadable.
+        roots = []
+    paths = {root / ".sharedock_trash": root for root in [active, *roots]}
+    paths[TRASH_DIR] = None
+    # Do not follow a replacement of a known trash directory with a link/junction.
+    found = []
+    for location, root in paths.items():
         try:
-            meta = json.loads(meta_path.read_text("utf-8"))
-            if isinstance(meta, dict) and isinstance(meta.get("deleted_at"), (int, float)):
-                deleted_at = float(meta["deleted_at"])
-        except Exception:
-            pass
-        if deleted_at is None:
-            try:
-                deleted_at = e.stat(follow_symlinks=False).st_mtime
-            except OSError:
-                continue
-        if now - deleted_at > max_age_sec:
-            shutil.rmtree(e.path, ignore_errors=True)
+            if location.is_dir() and location.resolve() == location:
+                found.append((location, root))
+        except (OSError, RuntimeError):
+            continue
+    return found
+
+
+def _trash_record(entry: Path, root: Path | None) -> dict | None:
+    try:
+        if (not _TRASH_ID_RE.fullmatch(entry.name) or not entry.is_dir()
+                or entry.resolve() != entry or not (entry / "item").exists()):
+            return None
+        meta = json.loads((entry / "meta.json").read_text("utf-8"))
+        orig_rel = meta["orig_rel"]
+        deleted_at = int(meta["deleted_at"])
+        recorded_root = meta.get("share_dir")
+        if root is None:
+            # Old records without the field belong to the original default receiving directory.
+            root = Path(recorded_root) if recorded_root else DEFAULT_SHARE_DIR
+        elif recorded_root and Path(recorded_root) != root:
+            return None
+        if not root.is_absolute() or not isinstance(orig_rel, str) or not orig_rel:
+            return None
+        return {"trash_id": entry.name, "orig_rel": orig_rel,
+                "name": str(meta.get("name", Path(orig_rel).name)),
+                "deleted_at": deleted_at, "root": root, "entry": entry}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError, RuntimeError):
+        # Unknown payloads are never eligible for automatic cleanup.
+        return None
 
 
 def _cleanup_old_trash(max_age_sec: int = _TRASH_TTL_SEC):
-    """清理当前同分区回收站与旧版回收站中超过 24 小时的旧条目。"""
     now = time.time()
-    seen_dirs: set[str] = set()
-    for tdir in (get_trash_dir(), TRASH_DIR):
-        try:
-            key = os.path.normcase(os.path.abspath(tdir))
-        except OSError:
-            continue
-        if key in seen_dirs:
-            continue
-        seen_dirs.add(key)
-        _cleanup_single_trash_dir(tdir, now, max_age_sec)
+    with _trash_lock:
+        for tdir, root in _trash_locations():
+            try:
+                entries = list(tdir.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                record = _trash_record(entry, root)
+                if record and now - record["deleted_at"] > max_age_sec:
+                    shutil.rmtree(entry, ignore_errors=True)
 
 
 def _cleanup_stale_sdparts(max_age_sec: int = _TRASH_TTL_SEC, budget_sec: float = 2.0):
@@ -1321,7 +1355,7 @@ def _is_forbidden_internal_dir(p: Path) -> bool:
     for reserved in (TRASH_DIR.resolve(), THUMBS_DIR.resolve()):
         if p == reserved or p.is_relative_to(reserved) or reserved.is_relative_to(p):
             return True
-    for cfg_file in (CONFIG_PATH.resolve(), MOUNTS_PATH.resolve(), NOTES_PATH.resolve()):
+    for cfg_file in (CONFIG_PATH.resolve(), MOUNTS_PATH.resolve(), NOTES_PATH.resolve(), TRASH_ROOTS_PATH.resolve()):
         if p == cfg_file:
             return True
     return False
@@ -1388,9 +1422,15 @@ async def update_settings(request: Request):
                 if target == mp or target.is_relative_to(mp) or mp.is_relative_to(target):
                     raise HTTPException(400, f"接收目录不能与已共享的「{mname}」互为父子目录")
 
-            cfg["share_dir"] = new_stored
             if target != old_active:
+                # Retain access to existing trash before changing the active directory.
+                if (old_active / ".sharedock_trash").is_dir():
+                    try:
+                        _remember_trash_root(old_active)
+                    except (OSError, ValueError) as exc:
+                        raise HTTPException(409, "无法保存旧回收站位置，接收目录未更换") from exc
                 share_dir_changed = True
+            cfg["share_dir"] = new_stored
 
         _save_config(cfg)
         SHARE_DIR = get_share_dir()
@@ -2035,7 +2075,8 @@ class _ZipCanceledError(Exception):
     """用户主动取消 ZIP 打包流传输时抛出。"""
 
 
-_ZERO_PAD_BLOCK = b"\x00" * _ZIP_READ_CHUNK
+class _ZipSourceChangedError(OSError):
+    """A source stopped matching the scanned ZIP entry."""
 
 
 def _iter_file_safe(
@@ -2045,18 +2086,15 @@ def _iter_file_safe(
     on_bytes=None,
     on_done=None,
 ):
-    """容错 512KB 文件块迭代器：支持取消信号，并在文件锁定/截断/增长时严格对齐声明大小。"""
+    """Read exactly the scanned source, or fail the archive instead of inventing bytes."""
     if cancel_ev is not None and cancel_ev.is_set():
         raise _ZipCanceledError()
-
-    if expected_size == 0:
-        if on_done is not None:
-            on_done()
-        return
-
-    sent = 0
     try:
         with open(path, "rb", buffering=0) as fh:
+            before = os.fstat(fh.fileno())
+            if expected_size is not None and before.st_size != expected_size:
+                raise _ZipSourceChangedError()
+            sent = 0
             while expected_size is None or sent < expected_size:
                 if cancel_ev is not None and cancel_ev.is_set():
                     raise _ZipCanceledError()
@@ -2068,22 +2106,12 @@ def _iter_file_safe(
                 if on_bytes is not None:
                     on_bytes(len(chunk))
                 yield chunk
-    except _ZipCanceledError:
-        raise
-    except OSError:
-        pass
-
-    if expected_size is not None and sent < expected_size:
-        while sent < expected_size:
-            if cancel_ev is not None and cancel_ev.is_set():
-                raise _ZipCanceledError()
-            rem = expected_size - sent
-            pad = _ZERO_PAD_BLOCK if rem >= len(_ZERO_PAD_BLOCK) else (b"\x00" * rem)
-            sent += len(pad)
-            if on_bytes is not None:
-                on_bytes(len(pad))
-            yield pad
-
+            after = os.fstat(fh.fileno())
+            if (expected_size is not None and sent != expected_size
+                    or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
+                raise _ZipSourceChangedError()
+    except OSError as exc:
+        raise _ZipSourceChangedError("打包源文件无法读取或已变化，请重新选择文件下载") from exc
     if on_done is not None:
         on_done()
 
@@ -2131,7 +2159,7 @@ def _coalesce_zip_stream(
         return
     except BaseException:
         if progress_entry is not None and progress_entry.get("status") == "streaming":
-            progress_entry["status"] = "canceled"
+            progress_entry["status"] = "failed"
         raise
 
 
@@ -2429,15 +2457,18 @@ async def create_share_link(request: Request):
         download_flag = bool(download_flag)
 
     p, vpath, _ = resolve_virtual_path(raw_path)
-    if not p.exists():
-        raise HTTPException(404, "文件或目录不存在")
+    try:
+        st = p.stat()
+        target_key = (str(p.resolve()), st.st_dev, st.st_ino)
+    except OSError as exc:
+        raise HTTPException(404, "文件或目录不存在") from exc
 
     now = time.time()
     with _share_links_lock:
         for stale_k in [k for k, v in _share_links.items() if now - float(v.get("created_at", 0)) > _SHARE_LINK_TTL_SEC]:
             _share_links.pop(stale_k, None)
         for existing_code, info in _share_links.items():
-            if info["path"] == vpath and info["download"] == download_flag:
+            if info["path"] == vpath and info["target"] == target_key and info["download"] == download_flag:
                 _share_links.move_to_end(existing_code)
                 return {"code": existing_code, "url_path": f"/s/{existing_code}"}
         code = _gen_short_code(6)
@@ -2445,6 +2476,7 @@ async def create_share_link(request: Request):
             code = _gen_short_code(6)
         _share_links[code] = {
             "path": vpath,
+            "target": target_key,
             "download": download_flag,
             "created_at": now,
         }
@@ -2455,8 +2487,14 @@ async def create_share_link(request: Request):
 
 
 @app.get("/s/{code}")
-def resolve_share_link(code: str):
-    """短链访问（24 小时有效）：文件流式下载；目录支持直接打包下载或跳转到前端路径。"""
+def resolve_share_link(code: str, request: Request):
+    """短链与普通下载使用同样的访客访问码规则。"""
+    if len(code) != 6 or any(ch not in _SHORT_CODE_ALPHABET for ch in code):
+        raise HTTPException(404, "分享链接不存在或已失效")
+    pin = _get_config_cached()["access_pin"]
+    if pin and not _is_local(request) and not _check_auth_cookie(request, pin):
+        return RedirectResponse(url=f"/#share={code}", status_code=303,
+                                headers={"Cache-Control": "no-store"})
     now = time.time()
     with _share_links_lock:
         info = _share_links.get(code)
@@ -2470,8 +2508,13 @@ def resolve_share_link(code: str):
         raise HTTPException(404, "分享链接不存在或已失效")
 
     p, vpath, _, root = resolve_virtual_path_with_root(info["path"])
-    if not p.exists():
-        raise HTTPException(404, "目标文件或目录已不存在")
+    try:
+        st = p.stat()
+        current_key = (str(p.resolve()), st.st_dev, st.st_ino)
+    except OSError as exc:
+        raise HTTPException(404, "目标文件或目录已不存在") from exc
+    if current_key != info.get("target"):
+        raise HTTPException(404, "目标文件或目录已变化，请重新生成分享链接")
     if p.is_file():
         return FileResponse(p, filename=p.name)
     if info.get("download"):
@@ -2797,125 +2840,134 @@ async def move_items(request: Request):
     return {"ok": True, "moved": moved_count, "renamed": renamed_count}
 
 
+def _move_to_trash(p: Path, vpath: str, share_dir: Path, trash_id: str):
+    trash_root = share_dir / ".sharedock_trash"
+    entry = trash_root / trash_id
+    with _trash_lock:
+        _remember_trash_root(share_dir)
+        trash_root.mkdir(exist_ok=True)
+        if trash_root.resolve() != trash_root:
+            raise OSError("回收站目录不能是链接")
+        entry.mkdir()
+        item = entry / "item"
+        try:
+            # Prepare recovery metadata first. The payload moves atomically on the same volume.
+            _atomic_write_json(entry / "meta.json", {
+                "trash_id": trash_id, "orig_rel": vpath, "name": p.name,
+                "is_dir": p.is_dir(), "deleted_at": int(time.time()), "share_dir": str(share_dir),
+            })
+            os.replace(p, item)
+        except BaseException:
+            # Never remove a payload while handling a delete or metadata failure.
+            if not item.exists() and not item.is_symlink():
+                try:
+                    (entry / "meta.json").unlink(missing_ok=True)
+                    entry.rmdir()
+                except OSError:
+                    pass
+            raise
+
+
 @app.post("/api/delete")
 async def delete_item(request: Request):
-    """移入同分区回收站（<share_dir>/.sharedock_trash/<trash_id>/），避免跨盘复制并支持撤销恢复。"""
+    """Move to the same-volume trash without losing the recovery metadata."""
     body = await _read_body_dict(request)
     path = str(body.get("path", "") or "")
     check_readonly(path)
-    share_dir = get_share_dir()
-    p, vpath, _ = resolve_virtual_path(path)
+    p, vpath, _, share_dir = resolve_virtual_path_with_root(path)
     if p == share_dir:
         raise HTTPException(400, "不能删除根目录")
     if not p.exists():
         raise HTTPException(404, "文件不存在")
-
     trash_id = secrets.token_hex(8)
-    trash_root = get_trash_dir()
-    entry_dir = trash_root / trash_id
-    orig_name = p.name
-    is_dir = p.is_dir()
-
-    def _move_to_trash():
-        entry_dir.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(p), str(entry_dir / "item"))
-        meta = {
-            "trash_id": trash_id,
-            "orig_rel": vpath,
-            "name": orig_name,
-            "is_dir": is_dir,
-            "deleted_at": int(time.time()),
-            "share_dir": str(share_dir),
-        }
-        _atomic_write_json(entry_dir / "meta.json", meta)
-        _cleanup_old_trash()
-
     try:
-        await asyncio.to_thread(_move_to_trash)
-    except OSError as e:
-        shutil.rmtree(entry_dir, ignore_errors=True)
-        raise HTTPException(400, f"删除失败: {e}")
-
+        await asyncio.to_thread(_move_to_trash, p, vpath, share_dir, trash_id)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(400, f"删除失败: {exc}") from exc
     _invalidate_size_cache(p)
     _notify_change("files")
-    return {"ok": True, "trash_id": trash_id, "name": orig_name}
+    return {"ok": True, "trash_id": trash_id, "name": p.name}
+
+
+@app.get("/api/trash")
+def trash_list(request: Request):
+    if not _is_local(request):
+        raise HTTPException(403, "只有主机可以查看回收站")
+    _cleanup_old_trash()
+    items = []
+    with _trash_lock:
+        for tdir, root in _trash_locations():
+            try:
+                entries = list(tdir.iterdir())
+            except OSError:
+                continue
+            for entry in entries:
+                rec = _trash_record(entry, root)
+                if rec:
+                    items.append({k: rec[k] for k in ("trash_id", "name", "orig_rel", "deleted_at")}
+                                 | {"share_dir": str(rec["root"])})
+    return {"items": sorted(items, key=lambda e: e["deleted_at"], reverse=True)}
+
+
+def _restore_trash_entry(trash_id: str, is_host: bool) -> tuple[Path, Path]:
+    active = get_share_dir()
+    with _trash_lock:
+        record = next((rec for tdir, root in _trash_locations()
+                       if (rec := _trash_record(tdir / trash_id, root)) is not None), None)
+        if record is None or time.time() - record["deleted_at"] > _TRASH_TTL_SEC:
+            raise HTTPException(404, "回收站记录不存在或已过期")
+        share_dir = record["root"]
+        if share_dir != active and not is_host:
+            raise HTTPException(403, "旧接收目录中的条目仅主机可恢复")
+        if not share_dir.is_dir() or share_dir.resolve() != share_dir:
+            raise HTTPException(409, "原接收目录不可用，未移动回收站中的文件")
+        parts = _normalize_rel(record["orig_rel"]).split("/")
+        clean = [validate_name(seg, allow_shares_keyword=(idx > 0)) for idx, seg in enumerate(parts)]
+        dest_hint = share_dir.joinpath(*clean)
+        parent = dest_hint.parent
+        if not parent.resolve().is_relative_to(share_dir):
+            raise HTTPException(400, "非法恢复路径")
+        parent.mkdir(parents=True, exist_ok=True)
+        entry = record["entry"]
+        item = entry / "item"
+        if item.resolve() != item:
+            raise HTTPException(400, "无法恢复链接条目")
+        with _upload_move_lock:
+            is_dir = item.is_dir()
+            for i in range(1000):
+                if not i:
+                    dest = dest_hint
+                elif is_dir:
+                    dest = dest_hint.with_name(f"{dest_hint.name} ({i})")
+                else:
+                    dest = dest_hint.with_name(f"{dest_hint.stem} ({i}){dest_hint.suffix}")
+                if not dest.resolve().is_relative_to(share_dir):
+                    raise HTTPException(400, "非法恢复路径")
+                if not dest.exists() and not dest.is_symlink():
+                    shutil.move(str(item), str(dest))
+                    # Payload is safely out; only remove non-payload metadata.
+                    try:
+                        (entry / "meta.json").unlink(missing_ok=True)
+                        entry.rmdir()
+                    except OSError:
+                        pass
+                    return dest, share_dir
+        raise HTTPException(400, "目标位置同名项过多，无法恢复")
 
 
 @app.post("/api/trash/restore")
 async def trash_restore(request: Request):
-    """从同分区回收站（或兼容旧版回收站）恢复文件或文件夹到原位置（若冲突自动加 (1) 后缀）。"""
     body = await _read_body_dict(request)
     trash_id = str(body.get("trash_id", "") or "").strip()
-    if not _TRASH_ID_RE.match(trash_id):
+    if not _TRASH_ID_RE.fullmatch(trash_id):
         raise HTTPException(400, "无效的回收站标识")
-
-    entry_dir = None
-    for cand_root in (get_trash_dir(), TRASH_DIR):
-        root_resolved = cand_root.resolve()
-        cand_entry = (root_resolved / trash_id).resolve()
-        if not cand_entry.is_relative_to(root_resolved):
-            raise HTTPException(400, "无效的回收站标识")
-        if (cand_entry / "meta.json").is_file() and (cand_entry / "item").exists():
-            entry_dir = cand_entry
-            break
-    if entry_dir is None:
-        raise HTTPException(404, "回收站记录不存在或已过期")
-
-    meta_path = entry_dir / "meta.json"
-    item_path = entry_dir / "item"
-
     try:
-        meta = json.loads(meta_path.read_text("utf-8"))
-        orig_rel = _normalize_rel(str(meta.get("orig_rel", "")))
-        is_dir = bool(meta.get("is_dir", item_path.is_dir()))
-    except Exception:
-        raise HTTPException(400, "回收站元数据损坏")
-
-    parts = [seg for seg in orig_rel.split("/") if seg]
-    if not parts:
-        raise HTTPException(400, "无法确定原路径")
-
-    share_dir = get_share_dir()
-    parent = share_dir
-    for i, seg in enumerate(parts[:-1]):
-        clean_seg = validate_name(seg, allow_shares_keyword=(i > 0))
-        parent = parent / clean_seg
-    orig_leaf = validate_name(parts[-1], allow_shares_keyword=(len(parts) > 1))
-
-    def _do_restore() -> Path:
-        if not parent.resolve().is_relative_to(share_dir):
-            raise HTTPException(400, "非法恢复路径")
-        parent.mkdir(parents=True, exist_ok=True)
-        dest_hint = parent / orig_leaf
-        with _upload_move_lock:
-            if is_dir:
-                cands = [dest_hint] + [dest_hint.with_name(f"{orig_leaf} ({i})") for i in range(1, 1000)]
-            else:
-                stem, suf = dest_hint.stem, dest_hint.suffix
-                cands = [dest_hint] + [dest_hint.with_name(f"{stem} ({i}){suf}") for i in range(1, 1000)]
-            final_dest = None
-            for cand in cands:
-                if not cand.resolve().is_relative_to(share_dir):
-                    raise HTTPException(400, "非法恢复路径")
-                if not cand.exists():
-                    final_dest = cand
-                    break
-            if final_dest is None:
-                raise HTTPException(400, "目标位置同名项过多，无法恢复")
-            shutil.move(str(item_path), str(final_dest))
-        shutil.rmtree(entry_dir, ignore_errors=True)
-        return final_dest
-
-    try:
-        restored = await asyncio.to_thread(_do_restore)
-    except HTTPException:
-        raise
-    except OSError as e:
-        raise HTTPException(400, f"恢复失败: {e}")
-
+        restored, root = await asyncio.to_thread(_restore_trash_entry, trash_id, _is_local(request))
+    except OSError as exc:
+        raise HTTPException(400, f"恢复失败: {exc}") from exc
     _invalidate_size_cache(restored)
     _notify_change("files")
-    return {"ok": True, "name": restored.name, "path": restored.relative_to(share_dir).as_posix()}
+    return {"ok": True, "name": restored.name, "path": restored.relative_to(root).as_posix()}
 
 
 # ---------- 局域网文字便签 ----------

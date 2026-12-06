@@ -2341,7 +2341,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="modal-head">
       <div class="modal-title-wrap">
         <div class="modal-title" id="shareLinkTitle">扫码直下</div>
-        <div class="modal-meta" id="shareLinkSub">手机扫码即可直接下载，无需再次输入访问码</div>
+        <div class="modal-meta" id="shareLinkSub">若主机启用了访问码，请先验证；短链随程序重启失效，最多有效 24 小时</div>
       </div>
       <button id="shareLinkClose" class="btn btn-ghost btn-icon btn-sm" type="button" aria-label="关闭">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -2420,6 +2420,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button id="openShareDirBtn" class="btn btn-sm" type="button">在电脑打开</button>
           <button id="pickShareDirBtn" class="btn btn-sm" type="button">更换接收目录…</button>
         </div>
+      </div>
+      <div class="setting-block">
+        <div class="setting-label">回收站</div>
+        <div class="setting-desc">在保留期内可恢复，文件会放回原接收目录。通常保留 24 小时。</div>
+        <button id="settingsTrashBtn" class="btn btn-sm" type="button" aria-expanded="false" aria-controls="settingsTrashItems">查看回收站</button>
+        <div id="settingsTrashItems" aria-live="polite" hidden></div>
       </div>
     </div>
     <div class="dialog-foot" style="border-top:1px solid var(--border);">
@@ -5139,6 +5145,12 @@ async function startZipDownload(paths, labelHint = "") {
         return;
       }
 
+      if (p.status === "failed") {
+        stopZipProgressPolling(true);
+        toast("打包失败：文件无法读取或已发生变化，请重新选择下载。", "error");
+        return;
+      }
+
       if (p.status === "done") {
         const doneTotal = total > 0 ? total : sent;
         const doneMeta = doneTotal > 0 ? `${fmtSize(doneTotal)} / ${fmtSize(doneTotal)} · 100%` : "100%";
@@ -5445,11 +5457,11 @@ async function refreshShareLink(it, downloadMode, openModal = false) {
     shareLinkShortPath = data.url_path || `/s/${data.code}`;
     $("#shareLinkTitle").textContent = it.name;
     if (!it.is_dir) {
-      $("#shareLinkSub").textContent = "手机扫码即可直接下载，免再次验证";
+      $("#shareLinkSub").textContent = "扫码下载；启用访问码时需先验证，短链重启失效";
     } else if (downloadMode) {
-      $("#shareLinkSub").textContent = "手机扫码即可直接打包下载整套 ZIP，免再次验证";
+      $("#shareLinkSub").textContent = "扫码下载 ZIP；启用访问码时需先验证，短链重启失效";
     } else {
-      $("#shareLinkSub").textContent = "手机扫码直达此文件夹浏览，也可切换为直接打包下载";
+      $("#shareLinkSub").textContent = "扫码浏览文件夹；启用访问码时需先验证，短链重启失效";
     }
     renderShareLinkQR();
     if (openModal) $("#shareLinkModal").hidden = false;
@@ -5669,6 +5681,53 @@ $("#setGuestMode").addEventListener("change", e => {
   }
 });
 
+async function loadHostTrash() {
+  const items = $("#settingsTrashItems");
+  items.textContent = "加载中…";
+  try {
+    const r = await apiFetch("/api/trash");
+    if (!r.ok) { items.textContent = "暂时无法读取回收站。"; return; }
+    const data = await r.json();
+    items.replaceChildren();
+    if (!data.items.length) { items.textContent = "回收站为空。"; return; }
+    for (const entry of data.items) {
+      const row = document.createElement("p");
+      const desc = document.createElement("span");
+      desc.textContent = `${entry.orig_rel}（${new Date(entry.deleted_at * 1000).toLocaleString()}） `;
+      desc.title = entry.share_dir;
+      const restore = document.createElement("button");
+      restore.className = "btn btn-sm";
+      restore.type = "button";
+      restore.textContent = "恢复";
+      restore.onclick = async () => {
+        restore.disabled = true;
+        try {
+          const result = await apiFetch("/api/trash/restore", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ trash_id: entry.trash_id }),
+          });
+          if (!result.ok) { await errToast(result); return; }
+          const restored = await result.json();
+          toast(`已恢复「${restored.name}」到原接收目录`, "ok");
+          await loadHostTrash();
+          await load(cur, { pushHash: false, preserveState: true });
+        } catch { toast("无法恢复，请检查连接并重试。", "error"); }
+        finally { restore.disabled = false; }
+      };
+      row.append(desc, restore);
+      items.append(row);
+    }
+  } catch { items.textContent = "暂时无法读取回收站。"; }
+}
+
+$("#settingsTrashBtn").onclick = async () => {
+  const items = $("#settingsTrashItems");
+  items.hidden = !items.hidden;
+  $("#settingsTrashBtn").setAttribute("aria-expanded", String(!items.hidden));
+  if (!items.hidden) await loadHostTrash();
+};
+
 async function openSettingsModal() {
   if (!isHost) return;
   const r = await apiFetch("/api/settings");
@@ -5679,6 +5738,8 @@ async function openSettingsModal() {
   $("#setAccessPin").value = cfg.access_pin || "";
   pendingShareDir = cfg.share_dir || "";
   $("#setShareDirText").textContent = pendingShareDir || "默认目录 (~/.sharedock/files)";
+  $("#settingsTrashItems").hidden = true;
+  $("#settingsTrashBtn").setAttribute("aria-expanded", "false");
   $("#settingsModal").hidden = false;
 }
 
@@ -6111,6 +6172,12 @@ async function initApp() {
     return;
   }
   hideAuthGate();
+  const pendingShare = /^#share=([A-Za-z0-9]{6})$/.exec(location.hash);
+  if (info && pendingShare) {
+    history.replaceState(null, "", location.pathname + location.search);
+    location.assign("/s/" + pendingShare[1]);
+    return;
+  }
   await Promise.all([
     load(pathFromHash(), { pushHash: false }),
     fetchNotes(false),
